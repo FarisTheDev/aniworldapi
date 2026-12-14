@@ -18,6 +18,8 @@ platform — no AnimeSalt routes, no second scraper, one host in and clean JSON 
 | 03 | `GET` | `/toonstream/episodes` | `url`, `season` | `{ seasons[], episodes[] }` |
 | 04 | `GET` | `/toonstream/streams` | `url` | `{ streams[], downloads[] }` |
 | 05 | `GET` | `/tmdb/episode-thumbnail` | `title`, `season`, `episode` | `{ found, thumbnails{} }` |
+| 06 | `GET` | `/toonstream/play` | `url`, `title?`, `poster?` | **framable HTML player page** |
+| 07 | `GET` | `/toonstream/embed` | `url` | **framable HTML (recursive proxy)** |
 
 ```bash
 curl "http://localhost:3000/search?q=naruto"
@@ -36,7 +38,9 @@ curl "http://localhost:3000/toonstream/streams?url=https://tooniboy.xyz/episode/
   "streams": [
     { "language": "Multi Audio", "server": "Ruby",
       "link": "https://rubystm.com/e/….html",
-      "resolved": false, "is_bypassed": false }
+      "resolved": false, "is_bypassed": false,
+      "type": "embed", "video_url": null,
+      "play_url": "https://<your-api>/toonstream/play?url=…" }
   ],
   "downloads": [
     { "server": "Ruby", "language": "Multi Audio",
@@ -44,6 +48,81 @@ curl "http://localhost:3000/toonstream/streams?url=https://tooniboy.xyz/episode/
   ]
 }
 ```
+
+---
+
+## Making every player work (the universal player)
+
+ToonStream hands back several servers per episode — `Ruby` (`rubystm.com`) is a
+real embed **player**, but the rest (`filesforever`, `filesunny`, `Moly` /
+`vidmoly`, `openx`, …) are **file / download hosts**. If you drop
+`streams[].link` straight into an `<iframe>` on your own domain, two things
+break:
+
+1. **Some embed players refuse framing** using `X-Frame-Options`, CSP,
+   Cloudflare, or their own browser-side checks — this can cause the
+   *"Player Not Showing"* symptom.
+2. **File hosts render a download page**, not a video, so they "don't work" as
+   players.
+
+`GET /toonstream/streams` now also returns, for every server:
+
+```jsonc
+{
+  "language": "Multi Audio",
+  "server": "Ruby",
+  "link": "https://rubystm.com/e/wmbdf4skt7tn.html",
+  "resolved": false,
+  "is_bypassed": false,
+  "type": "embed",                 // embed | download
+  "video_url": null,               // direct .m3u8/.mp4 when we could resolve it
+  "play_url": "https://<your-api>/toonstream/play?url=https://rubystm.com/e/…"
+}
+```
+
+### Use `play_url`, not `link`
+
+`play_url` points at `GET /toonstream/play`, which serves a framable player page
+from the API origin instead of putting the third-party URL directly in your
+site's iframe. It best-effort:
+
+* rewrites static nested iframes recursively;
+* sends the source page as the `Referer` on server-side requests;
+* attempts to dismiss common click-to-play overlays;
+* detects direct `.m3u8` / `.mp4` URLs in returned markup and plays them in a
+  `<video>` element (HLS via hls.js).
+
+This is not a guarantee that every host will play. It cannot bypass DRM,
+CAPTCHAs, expiring tokens, host-side bot checks, or formats that require a
+host's own JavaScript/API. Some resources are loaded dynamically and are not
+visible in the initial HTML. The sandbox could only test this against a local
+mock embed host; verify each provider from the deployed API before relying on
+it in production.
+
+```html
+<!-- BEFORE: only Ruby works, the rest are blank / download pages -->
+<iframe src={stream.link}></iframe>
+
+<!-- AFTER: route every server through the best-effort player -->
+<iframe
+  src={stream.play_url}
+  allow="autoplay; fullscreen; encrypted-media"
+  allowfullscreen
+  referrerpolicy="no-referrer"></iframe>
+```
+
+You can also hit `/toonstream/play` directly with any `link`:
+
+```bash
+curl "https://<your-api>/toonstream/play?url=https://rubystm.com/e/wmbdf4skt7tn.html"
+# -> framable HTML player page
+```
+
+> **Note:** `/toonstream/play` performs server-side fetches, follows redirects
+> only after validating each destination, and rejects private/reserved network
+> targets. Some hosts hide the real file behind a click-wall or load it
+> dynamically; the player may still be unavailable. Put a rate limiter in front
+> before sharing this public proxy endpoint.
 
 ---
 
