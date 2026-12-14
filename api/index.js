@@ -28,9 +28,9 @@ const SOURCE_BASE = 'https://tooniboy.xyz';
 const TMDB_API_KEY = process.env.TMDB_API_KEY || '';
 
 const REQUEST_TIMEOUT = 12000;
-// Proxy fetches are one-shot per request (nested frames are fetched by the
-// browser against /toonstream/embed), so a slightly tighter ceiling is safe.
-const PROXY_TIMEOUT = 10000;
+// Some player hosts take longer than 10 seconds to return their embed page.
+// Keep the fetch budget below the Vercel function duration configured below.
+const PROXY_TIMEOUT = 25000;
 
 // Browser-like User-Agent reused everywhere so the target never rejects us.
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
@@ -784,5 +784,9 @@ app.use((req, res) => {
 if (process.env.NODE_ENV !== 'production') {
     app.listen(PORT, () => console.log(`ToonsWorld API listening on http://localhost:${PORT}`));
 }
+
+// Vercel needs a longer function window than its short default because player
+// hosts can take >10s just to return their embed page.
+export const config = { maxDuration: 30 };
 
 export default app;
