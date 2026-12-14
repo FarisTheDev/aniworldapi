@@ -101,28 +101,40 @@ export const streams = {
       "server": "Ruby",
       "link": "https://rubystm.com/e/wmbdf4skt7tn.html",
       "resolved": false,
-      "is_bypassed": false
+      "is_bypassed": false,
+      "type": "embed",
+      "video_url": null,
+      "play_url": "https://<your-api>/toonstream/play?url=https://rubystm.com/e/wmbdf4skt7tn.html"
     },
     {
       "language": "Multi Audio",
       "server": "SD",
       "link": "https://filesforever.link/embed/h0zdyu7",
       "resolved": false,
-      "is_bypassed": false
+      "is_bypassed": false,
+      "type": "embed",
+      "video_url": null,
+      "play_url": "https://<your-api>/toonstream/play?url=https://filesforever.link/embed/h0zdyu7"
     },
     {
       "language": "Multi Audio",
       "server": "HD",
       "link": "https://filesforever.link/embed/f5d73gb",
       "resolved": false,
-      "is_bypassed": false
+      "is_bypassed": false,
+      "type": "embed",
+      "video_url": null,
+      "play_url": "https://<your-api>/toonstream/play?url=https://filesforever.link/embed/f5d73gb"
     },
     {
       "language": "Multi Audio",
       "server": "FHD",
       "link": "https://filesforever.link/embed/e44ksce",
       "resolved": false,
-      "is_bypassed": false
+      "is_bypassed": false,
+      "type": "embed",
+      "video_url": null,
+      "play_url": "https://<your-api>/toonstream/play?url=https://filesforever.link/embed/e44ksce"
     }
   ],
   "downloads": [
@@ -161,6 +173,21 @@ export const tmdb = {
   }
 } as const;
 
+export const play = {
+  note: "Returns a best-effort framable HTML player page. Point it at streams[].link or use streams[].play_url. Results depend on the host: DRM, CAPTCHA, expiring URLs, bot checks, and dynamically loaded media may still prevent playback.",
+  example: "/toonstream/play?url=https%3A%2F%2Frubystm.com%2Fe%2Fwmbdf4skt7tn.html",
+  solves: "Rewrites static nested frames and plays direct media URLs when detectable; it cannot guarantee support for every host.",
+  extra_params: {
+    title: "optional — shown in the player UI",
+    poster: "optional — poster image URL"
+  }
+} as const;
+
+export const embed = {
+  note: "Internal recursive proxy used by /toonstream/play for nested iframes. Fetches a remote embed and re-serves it from the API origin so it can be framed anywhere.",
+  example: "/toonstream/embed?url=https://rubystm.com/e/wmbdf4skt7tn.html"
+} as const;
+
 export type SampleKey = keyof typeof samples;
 
 export const samples = {
@@ -169,4 +196,6 @@ export const samples = {
   episodes,
   streams,
   tmdb,
+  play,
+  embed,
 } as const;

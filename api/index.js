@@ -13,6 +13,8 @@
 import express from 'express';
 import axios from 'axios';
 import * as cheerio from 'cheerio';
+import { lookup } from 'node:dns/promises';
+import { isIP } from 'node:net';
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -26,6 +28,12 @@ const SOURCE_BASE = 'https://tooniboy.xyz';
 const TMDB_API_KEY = process.env.TMDB_API_KEY || '';
 
 const REQUEST_TIMEOUT = 12000;
+// Proxy fetches are one-shot per request (nested frames are fetched by the
+// browser against /toonstream/embed), so a slightly tighter ceiling is safe.
+const PROXY_TIMEOUT = 10000;
+
+// Browser-like User-Agent reused everywhere so the target never rejects us.
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 
 app.use(express.json());
 
@@ -52,20 +60,24 @@ app.use((req, res, next) => {
 
 // Browser-like headers so the target does not reject the scraper.
 const getHeaders = (refererUrl) => ({
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+    'User-Agent': UA,
     'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
     'Accept-Language': 'en-US,en;q=0.9',
     'Referer': refererUrl || 'https://google.com'
 });
 
-// Turn any protocol-relative / root-relative href into an absolute URL.
+// Turn any protocol-relative / root-relative / directory-relative href into an
+// absolute URL, resolving relative paths against the page base correctly.
 const absUrl = (url, base = SOURCE_BASE) => {
     if (!url) return url;
     const clean = url.trim();
     if (clean.startsWith('//')) return `https:${clean}`;
-    if (clean.startsWith('http')) return clean;
-    if (clean.startsWith('/')) return `${base}${clean}`;
-    return `${base}/${clean}`;
+    if (/^https?:\/\//i.test(clean)) return clean;
+    try {
+        return new URL(clean, base || SOURCE_BASE).href;
+    } catch {
+        return clean;
+    }
 };
 
 // Preserve exact URL structure, force a trailing slash on page routes.
@@ -195,6 +207,206 @@ const resolveEmbedUrl = async (embedUrl) => {
 };
 
 // ---------------------------------------------------------------------------
+// Scraper: universal player proxy
+// ---------------------------------------------------------------------------
+// Every third-party host here either blocks being framed (X-Frame-Options /
+// Cloudflare) or is a file host that only shows a download page. To make *every*
+// server playable we serve the player from our own origin (which is framable)
+// and recursively proxy any nested frames, while spoofing the Referer so
+// anti-leech checks that reject foreign referrers (like toonsworld.bond) pass.
+
+const escapeHtml = (s) =>
+    String(s).replace(/[&<>"']/g, (c) => (
+        { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
+    ));
+
+// Origin the API is being served from — used to build absolute play_url values.
+const selfOrigin = (req) => {
+    const proto = (req.headers['x-forwarded-proto'] || (req.secure ? 'https' : 'http')).split(',')[0];
+    return `${proto}://${req.headers.host}`;
+};
+
+// Look for a directly-playable video file somewhere in a page.
+const findDirectVideo = (html, pageUrl) => {
+    if (!html) return null;
+    // 1) explicit <video>/<source> tags
+    const tag = html.match(/<(?:video|source)[^>]*\ssrc=["']([^"']+\.(?:m3u8|mp4|webm|m4v|mov)[^"']*)["']/i);
+    if (tag) return absUrl(tag[1], pageUrl);
+    // 2) file: / src: style assignments in inline JSON/JS
+    const json = html.match(/(?:file|src)\s*:\s*["']([^"']+\.(?:m3u8|mp4|webm|m4v|mov)[^"']*)["']/i);
+    if (json) return absUrl(json[1], pageUrl);
+    // 3) any quoted direct media URL
+    const quoted = html.match(/"([^"]+\.(?:m3u8|mp4|webm|m4v|mov)(?:\?[^"]*)?)"/i);
+    if (quoted) return absUrl(quoted[1], pageUrl);
+    return null;
+};
+
+// A self-contained HTML page that plays a direct video file (HLS via hls.js).
+const videoPlayerHtml = ({ videoUrl, poster, title }) => {
+    const isHls = /\.m3u8(\?|$)/i.test(videoUrl);
+    const safeTitle = escapeHtml(title || 'ToonsWorld');
+    const hlsScript = isHls
+        ? `<script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.13/dist/hls.min.js"></script>
+<script>
+(function(){
+  var v=document.getElementById('tw-video');
+  if(window.Hls&&Hls.isSupported()){var h=new Hls();h.loadSource(${JSON.stringify(videoUrl)});h.attachMedia(v);}
+  else if(v.canPlayType('application/vnd.apple.mpegurl')){v.src=${JSON.stringify(videoUrl)};}
+})();
+</script>`
+        : '';
+    return `<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${safeTitle}</title>
+<style>html,body{margin:0;height:100%;background:#000}#tw-video{width:100%;height:100%;display:block;background:#000}</style>
+</head><body>
+<video id="tw-video" controls autoplay playsinline ${poster ? `poster="${escapeHtml(poster)}"` : ''}></video>
+${hlsScript}
+</body></html>`;
+};
+
+// Turn a remote embed page into something we can safely frame from our origin.
+const proxyPageHtml = (html, pageUrl) => {
+    const $ = cheerio.load(html);
+
+    // Drop any meta CSP / X-Frame-Options the remote tries to push onto us.
+    $('meta[http-equiv]').each((i, el) => {
+        const h = ($(el).attr('http-equiv') || '').toLowerCase();
+        if (h === 'content-security-policy' || h === 'x-frame-options') $(el).remove();
+    });
+
+    // Resolve every relative asset against the real host.
+    const base = `${new URL(pageUrl).origin}/`;
+    $('base').remove();
+    $('head').first().prepend(`<base href="${base}">`);
+
+    // Recurse every nested frame back through our proxy so deep embeds stay
+    // framable and inherit our referer spoofing.
+    $('iframe, frame, embed').each((i, el) => {
+        const node = $(el);
+        let src = node.attr('src') || node.attr('data-src') || node.attr('data-lazy-src');
+        if (!src || /^(about:|javascript:|data:)/i.test(src)) return;
+        const absolute = absUrl(src, pageUrl);
+        node.attr('src', `/toonstream/embed?url=${encodeURIComponent(absolute)}`);
+        node.removeAttr('data-src').removeAttr('data-lazy-src');
+        node.removeAttr('sandbox'); // a sandbox would kill the player
+    });
+
+    // Auto-dismiss click-to-play overlays / ad layers and press play.
+    const booster = `<script>
+(function(){
+  function clean(){
+    try{
+      var kill=['.overlay','.popup','.ads','.ad-container','[id*=ads i]','[class*=ads i]','[class*=overlay i]','[class*=pop i]'];
+      kill.forEach(function(s){document.querySelectorAll(s).forEach(function(e){if(e&&e.remove)e.remove();});});
+      var triggers=document.querySelectorAll('button,.play-btn,[class*=play i],a[class*=play i]');
+      triggers.forEach(function(b){
+        var t=(b.textContent||'')+(b.getAttribute('aria-label')||'')+(b.title||'');
+        if(/play|▶|►|start|watch/i.test(t)){try{b.click();}catch(e){}}
+      });
+      var v=document.querySelector('video');
+      if(v){var p=v.play&&v.play();if(p&&p.catch)p.catch(function(){});}
+    }catch(e){}
+  }
+  document.addEventListener('DOMContentLoaded',function(){clean();setInterval(clean,1200);});
+  window.addEventListener('load',function(){clean();setInterval(clean,1200);});
+})();
+</script>`;
+
+    $('body').append(booster);
+    return $.html();
+};
+
+// The player accepts third-party URLs, so guard against being used as an SSRF
+// proxy into localhost, private networks, or cloud metadata endpoints.
+const isPublicAddress = (address) => {
+    const family = isIP(address);
+    if (family === 4) {
+        const octets = address.split('.').map(Number);
+        const [a, b, c] = octets;
+        return !(
+            a === 0 || a === 10 || a === 127 || a >= 224
+            || (a === 100 && b >= 64 && b <= 127)
+            || (a === 169 && b === 254)
+            || (a === 172 && b >= 16 && b <= 31)
+            || (a === 192 && (b === 0 || b === 168))
+            || (a === 192 && b === 0 && c === 2)
+            || (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100)))
+            || (a === 203 && b === 0 && c === 113)
+        );
+    }
+    if (family === 6) {
+        const normalized = address.toLowerCase();
+        // Permit global unicast only; reject unique-local, link-local,
+        // loopback, mapped IPv4, multicast, and documentation ranges.
+        return /^2[0-9a-f]{3}:/i.test(normalized)
+            && !/^2001:db8:/i.test(normalized);
+    }
+    return false;
+};
+
+class ProxyTargetError extends Error {}
+
+const validateProxyTarget = async (targetUrl) => {
+    const parsed = new URL(targetUrl);
+    if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) {
+        throw new ProxyTargetError('Only public HTTP(S) URLs are allowed.');
+    }
+    const hostname = parsed.hostname.toLowerCase().replace(/\.$/, '');
+    if (!hostname || /(^|\.)(localhost|local|internal|test|invalid|example|onion)$/.test(hostname)) {
+        throw new ProxyTargetError('Private or reserved hostnames are not allowed.');
+    }
+    if (process.env.ALLOW_PRIVATE_PROXY_TARGETS === 'true') return;
+
+    const addresses = isIP(hostname)
+        ? [{ address: hostname }]
+        : await lookup(hostname, { all: true, verbatim: true });
+    if (!addresses.length || addresses.some(({ address }) => !isPublicAddress(address))) {
+        throw new ProxyTargetError('Private or non-public network targets are not allowed.');
+    }
+};
+
+// Shared fetcher for the proxy. Redirects are followed manually so each
+// destination gets the same public-network check before the next request.
+const fetchForProxy = async (targetUrl) => {
+    let currentUrl = targetUrl;
+    for (let hop = 0; hop <= 5; hop += 1) {
+        await validateProxyTarget(currentUrl);
+        const host = new URL(currentUrl).hostname;
+        const response = await axios.get(currentUrl, {
+            headers: {
+                'User-Agent': UA,
+                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+                'Accept-Language': 'en-US,en;q=0.9',
+                'Referer': `${SOURCE_BASE}/`,
+                'Origin': `${new URL(currentUrl).protocol}//${host}`
+            },
+            timeout: PROXY_TIMEOUT,
+            maxRedirects: 0,
+            responseType: 'text',
+            validateStatus: (status) => status < 400
+        });
+        const location = response.headers.location;
+        if (![301, 302, 303, 307, 308].includes(response.status) || !location) return response;
+        if (hop === 5) throw new Error('Upstream redirect limit exceeded.');
+        currentUrl = new URL(location, currentUrl).href;
+    }
+    throw new Error('Upstream redirect limit exceeded.');
+};
+
+// Frame-friendly response headers for the HTML player routes.
+const setPlayerHeaders = (res) => {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('X-Frame-Options', 'ALLOWALL');
+    res.setHeader('Content-Security-Policy', 'frame-ancestors *');
+    res.setHeader('Access-Control-Allow-Origin', '*');
+};
+
+const playerErrorHtml = (message) =>
+    `<!doctype html><html><head><meta charset="utf-8"><style>body{margin:0;background:#0b0b0f;color:#e8e8e8;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh}</style></head>` +
+    `<body><div style="text-align:center;padding:1.5rem"><div style="font-size:2rem">⚠️</div><p style="opacity:.8">Player unavailable</p><p style="opacity:.5;font-size:.85rem">${escapeHtml(message)}</p></div></body></html>`;
+
+// ---------------------------------------------------------------------------
 // Routes
 // ---------------------------------------------------------------------------
 
@@ -212,6 +424,8 @@ const serviceCard = (req, res) => {
             'GET /toonstream/search?q=<query>',
             'GET /toonstream/episodes?url=<series_url>&season=<n>',
             'GET /toonstream/streams?url=<episode_url>',
+            'GET /toonstream/play?url=<stream_link>  (framable universal player)',
+            'GET /toonstream/embed?url=<embed_link> (recursive proxy used by /play)',
             'GET /tmdb/episode-thumbnail?title=&season=&episode='
         ]
     });
@@ -439,11 +653,24 @@ app.get('/toonstream/streams', async (req, res) => {
             });
         });
 
+        const origin = selfOrigin(req);
+        const streamsOut = streams.map((s) => {
+            // File/download mirrors render a download page, not a player.
+            const isFileMirror = /filesforever|filesunny|vidmoly|openx|\/file\/|download/i.test(s.link)
+                && !/\/embed\//i.test(s.link);
+            return {
+                ...s,
+                type: isFileMirror ? 'download' : 'embed',
+                video_url: s.resolved ? s.link : null,
+                play_url: `${origin}/toonstream/play?url=${encodeURIComponent(s.link)}`
+            };
+        });
+
         res.json({
             title: title || null,
             poster_image: poster,
             thumbnail_image: backdrop,
-            streams,
+            streams: streamsOut,
             downloads
         });
     } catch (err) {
@@ -492,6 +719,53 @@ app.get('/tmdb/episode-thumbnail', async (req, res) => {
         return res.status(404).json({ error: 'Episode found on TMDB, but no still image exists for it.' });
     } catch (err) {
         handleScraperError(res, err, 'Failed to query TMDB API');
+    }
+});
+
+// 06 — universal embed proxy (recursively used by nested frames)
+app.get('/toonstream/embed', async (req, res) => {
+    const target = req.query.url;
+    if (!target || !/^https?:\/\//i.test(target)) {
+        setPlayerHeaders(res);
+        return res.status(400).send(playerErrorHtml('Missing or invalid url parameter.'));
+    }
+    try {
+        const { data, request } = await fetchForProxy(target);
+        const finalUrl = request?.res?.responseUrl || target;
+        setPlayerHeaders(res);
+        res.send(proxyPageHtml(data, finalUrl));
+    } catch (err) {
+        setPlayerHeaders(res);
+        res.status(err instanceof ProxyTargetError ? 400 : 502)
+            .send(playerErrorHtml(err?.message || 'Upstream request failed.'));
+    }
+});
+
+// 07 — top-level player page for any stream link
+// Resolves a direct video file when possible (file hosts) and otherwise proxies
+// the embed so it can be framed on any site. Always returns framable HTML.
+app.get('/toonstream/play', async (req, res) => {
+    const target = req.query.url;
+    const title = req.query.title;
+    const poster = req.query.poster;
+    if (!target || !/^https?:\/\//i.test(target)) {
+        setPlayerHeaders(res);
+        return res.status(400).send(playerErrorHtml('Missing or invalid url parameter.'));
+    }
+    try {
+        const { data, request } = await fetchForProxy(target);
+        const finalUrl = request?.res?.responseUrl || target;
+        const direct = findDirectVideo(data, finalUrl);
+        setPlayerHeaders(res);
+        if (direct) {
+            res.send(videoPlayerHtml({ videoUrl: direct, poster, title }));
+        } else {
+            res.send(proxyPageHtml(data, finalUrl));
+        }
+    } catch (err) {
+        setPlayerHeaders(res);
+        res.status(err instanceof ProxyTargetError ? 400 : 502)
+            .send(playerErrorHtml(err?.message || 'Upstream request failed.'));
     }
 });
 

@@ -19,7 +19,7 @@ export type EndpointDef = {
 
 /**
  * The routing schedule. Every row here is a real route in api/index.js and
- * every payload in `samples` was recorded from a live run against tooniboy.xyz.
+ * payloads in `samples` are representative examples; proxy samples use a local mock.
  */
 export const ENDPOINTS: EndpointDef[] = [
   {
@@ -88,6 +88,32 @@ export const ENDPOINTS: EndpointDef[] = [
       { name: "episode", placeholder: "4", def: "4" },
     ],
     sampleKey: "tmdb",
+  },
+  {
+    id: "play",
+    num: "05",
+    method: "GET",
+    path: "/toonstream/play",
+    blurb: "Best-effort framable player page. Rewrites static nested iframes and can play direct HLS/MP4 URLs when they are exposed in the initial HTML; protected or dynamically loaded hosts may still fail.",
+    returns: "text/html (player page)",
+    params: [
+      { name: "url", placeholder: "https://rubystm.com/e/…", def: "https://rubystm.com/e/wmbdf4skt7tn.html" },
+      { name: "title", placeholder: "Episode title", def: "" },
+      { name: "poster", placeholder: "poster url", def: "" },
+    ],
+    sampleKey: "play",
+  },
+  {
+    id: "embed",
+    num: "06",
+    method: "GET",
+    path: "/toonstream/embed",
+    blurb: "Recursive proxy used internally by /toonstream/play for nested iframes. Fetches a remote embed and re-serves it from the API origin so it can be framed anywhere.",
+    returns: "text/html (proxied embed)",
+    params: [
+      { name: "url", placeholder: "https://…/embed/…", def: "https://rubystm.com/e/wmbdf4skt7tn.html" },
+    ],
+    sampleKey: "embed",
   },
 ];
 
