@@ -1,5 +1,5 @@
-// Recorded payloads captured from a live run of ToonsWorld API against tooniboy.xyz.
-// Used by the console when it is in SIM mode (no local server required).
+// Representative API payloads used by the console in SIM mode (no local server required).
+// AnimeSalt examples are illustrative and have not been confirmed against live pages.
 
 export const status = {
   "api": "ToonsWorld API",
@@ -7,14 +7,19 @@ export const status = {
   "status": "Active",
   "message": "ToonsWorld scraper API is running.",
   "sources": [
-    "ToonStream"
+    "ToonStream",
+    "AnimeSalt"
   ],
   "base": "https://tooniboy.xyz",
+  "bases": { "toonstream": "https://tooniboy.xyz", "animesalt": "https://animesalt.cx" },
   "endpoints": [
-    "GET /search?q=<query>",
+    "GET /search?q=<query>&source=toonstream|animesalt|all",
     "GET /toonstream/search?q=<query>",
     "GET /toonstream/episodes?url=<series_url>&season=<n>",
     "GET /toonstream/streams?url=<episode_url>",
+    "GET /animesalt/search?q=<query>",
+    "GET /animesalt/episodes?url=<series_url>&season=<n>",
+    "GET /animesalt/streams?url=<episode_url>",
     "GET /tmdb/episode-thumbnail?title=&season=&episode="
   ]
 } as const;
@@ -159,6 +164,61 @@ export const streams = {
   ]
 } as const;
 
+export const animesaltSearch = {
+  source: "AnimeSalt",
+  query: "naruto",
+  total: 1,
+  results: [
+    {
+      title: "Example Anime Series",
+      link: "https://animesalt.cx/anime/example-series/",
+      image: "https://images.example/poster.jpg",
+      type: "series",
+      rating: null,
+      source: "AnimeSalt"
+    }
+  ]
+} as const;
+
+export const animesaltEpisodes = {
+  source: "AnimeSalt",
+  title: "Example Anime Series",
+  poster_image: "https://images.example/poster.jpg",
+  thumbnail_image: null,
+  page_url: "https://animesalt.cx/anime/example-series/",
+  seasons: [{ name: "Season 1", seasonNum: "1", ajaxUrl: "https://animesalt.cx/anime/example-series/" }],
+  episodes: [
+    {
+      epNum: "1x1",
+      season: "1",
+      episode: "1",
+      title: "Episode 1",
+      link: "https://animesalt.cx/episode/example-series-episode-1/",
+      image: null
+    }
+  ]
+} as const;
+
+export const animesaltStreams = {
+  source: "AnimeSalt",
+  title: "Example Anime Series Episode 1",
+  poster_image: "https://images.example/poster.jpg",
+  thumbnail_image: null,
+  streams: [
+    {
+      language: "Default",
+      server: "Example Player",
+      link: "https://player.example/embed/demo",
+      resolved: false,
+      is_bypassed: false,
+      type: "embed",
+      video_url: null,
+      play_url: "https://<your-api>/toonstream/play?url=https%3A%2F%2Fplayer.example%2Fembed%2Fdemo"
+    }
+  ],
+  downloads: []
+} as const;
+
 export const tmdb = {
   "found": true,
   "tv_id": 114410,
@@ -195,6 +255,9 @@ export const samples = {
   search,
   episodes,
   streams,
+  animesaltSearch,
+  animesaltEpisodes,
+  animesaltStreams,
   tmdb,
   play,
   embed,

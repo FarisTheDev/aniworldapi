@@ -1,6 +1,6 @@
 # ToonsWorld API — Reference
 
-This API searches ToonStream, extracts series episodes and stream links, and provides a best-effort HTML player proxy.
+This API searches ToonStream and AnimeSalt, extracts series episodes and stream links, and provides a best-effort HTML player proxy.
 
 > **Base URL:** Replace `https://<api-domain>` in examples with the domain of your deployed **API** project in Vercel. Do not assume the API and the ToonsWorld website use the same domain.
 >
@@ -12,7 +12,8 @@ This API searches ToonStream, extracts series episodes and stream links, and pro
 - Responses: JSON for data routes; HTML for player routes
 - CORS: `Access-Control-Allow-Origin: *`
 - The `/api` prefix is also supported: `/api/search` is equivalent to `/search`, and similarly for the other API routes.
-- Most scraper routes read from ToonStream at `https://tooniboy.xyz`.
+- ToonStream routes read from `https://tooniboy.xyz`; AnimeSalt routes read from `https://animesalt.cx`.
+- AnimeSalt extraction targets common static anime-site markup. Its live page structure has not been validated from this sandbox, so returned lists may be empty or incomplete if the site uses different selectors or client-rendered content.
 
 ## Endpoints
 
@@ -24,16 +25,18 @@ Returns the service name, status, source, and route list.
 curl 'https://<api-domain>/status'
 ```
 
-### `GET /search` — search ToonStream
+### `GET /search` — search one or both providers
 
 | Query | Required | Description |
 |---|---:|---|
 | `q` | Yes | Search text |
+| `source` | No | `toonstream` (default), `animesalt`, or `all` |
 
-`GET /toonstream/search` is an equivalent dedicated route.
+`GET /toonstream/search` and `GET /animesalt/search` are provider-specific routes.
 
 ```bash
-curl 'https://<api-domain>/search?q=naruto'
+curl 'https://<api-domain>/search?q=naruto&source=all'
+curl 'https://<api-domain>/animesalt/search?q=naruto'
 ```
 
 Response shape:
@@ -141,6 +144,31 @@ Example shape:
 }
 ```
 
+### `GET /animesalt/episodes` — list AnimeSalt seasons and episodes
+
+| Query | Required | Description |
+|---|---:|---|
+| `url` | Yes | AnimeSalt series page URL (`animesalt.cx` or a subdomain) |
+| `season` | No | Optional season number, when the source page exposes season data |
+
+```bash
+curl 'https://<api-domain>/animesalt/episodes?url=https%3A%2F%2Fanimesalt.cx%2Fanime%2Fexample-series%2F'
+```
+
+Returns the same normalized `title`, `poster_image`, `seasons[]`, and `episodes[]` fields as the ToonStream episode route, prefixed with `source: "AnimeSalt"`. Episode extraction uses common season/episode link markup and can return incomplete results if AnimeSalt changes its theme or builds its episode list in browser JavaScript.
+
+### `GET /animesalt/streams` — extract AnimeSalt player links
+
+| Query | Required | Description |
+|---|---:|---|
+| `url` | Yes | AnimeSalt episode page URL (`animesalt.cx` or a subdomain) |
+
+```bash
+curl 'https://<api-domain>/animesalt/streams?url=https%3A%2F%2Fanimesalt.cx%2Fepisode%2Fexample-episode%2F'
+```
+
+Returns `source`, `title`, `poster_image`, `streams[]`, and `downloads[]`. The adapter inspects static iframe/frame, video/source, and player/download links in the returned HTML. Each extracted stream has a `play_url` pointing to `/toonstream/play`. Client-rendered server selectors or API-loaded player links may not appear in the HTML and therefore may be missed.
+
 ### `GET /toonstream/play` — best-effort framable player
 
 Returns HTML, not JSON.
@@ -204,7 +232,7 @@ On success, returns `found`, TV/show and episode metadata, and image URLs under 
 - A requested season that is not found returns `404` and may include `available_seasons`.
 - Missing `TMDB_API_KEY` returns `503` for the TMDb route.
 - The player routes return HTML. Invalid or private-network targets return `400`; upstream fetch failures return `502`.
-- Scraper routes can return upstream errors when ToonStream blocks, changes, or times out. Check the JSON `error`, `upstream_status`, and `details` fields.
+- Scraper routes can return upstream errors when ToonStream or AnimeSalt blocks, changes, or times out. Check the JSON `error`, `upstream_status`, and `details` fields.
 - If streams are returned but playback fails, confirm your site uses `stream.play_url` (not `stream.link`) and check whether that host requires DRM, CAPTCHA, or dynamic scripts.
 
 ## Security and deployment notes

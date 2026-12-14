@@ -1,9 +1,8 @@
 /**
  * ToonsWorld API ™
  * ---------------------------------------------------------------------------
- * A serverless-friendly streaming extraction API for ToonStream's new home,
- * https://tooniboy.xyz  —  built in the spirit of FetchStream API, but sourced
- * from a single target platform only (ToonStream / Tooniboy).
+ * A serverless-friendly search and stream extraction API for ToonStream
+ * (https://tooniboy.xyz) and AnimeSalt (https://animesalt.cx).
  *
  * Stack : Express 4 + Axios + Cheerio (CommonJS, Vercel @vercel/node ready)
  * Run   : node api/index.js   ->  http://localhost:3000
@@ -25,6 +24,8 @@ const PORT = process.env.PORT || 3000;
 
 const SOURCE_NAME = 'ToonStream';
 const SOURCE_BASE = 'https://tooniboy.xyz';
+const ANIMESALT_NAME = 'AnimeSalt';
+const ANIMESALT_BASE = 'https://animesalt.cx';
 const TMDB_API_KEY = process.env.TMDB_API_KEY || '';
 
 const REQUEST_TIMEOUT = 12000;
@@ -119,6 +120,31 @@ const parseXNum = (num) => {
     return m ? { season: m[1], episode: m[2] } : { season: null, episode: null };
 };
 
+const isSourcePageUrl = (rawUrl, baseUrl) => {
+    try {
+        const target = new URL(rawUrl);
+        const source = new URL(baseUrl);
+        return ['http:', 'https:'].includes(target.protocol)
+            && (target.hostname === source.hostname || target.hostname.endsWith(`.${source.hostname}`));
+    } catch {
+        return false;
+    }
+};
+
+const sourcePageUrl = (rawUrl, baseUrl) => {
+    if (!isSourcePageUrl(rawUrl, baseUrl)) throw new Error(`Only ${baseUrl} URLs are accepted`);
+    return new URL(rawUrl).href;
+};
+
+const imageFrom = ($, element, baseUrl) => {
+    const img = $(element).find('img').first();
+    const raw = img.attr('data-src') || img.attr('data-lazy-src') || img.attr('data-original')
+        || img.attr('src') || img.attr('srcset')?.split(',')[0]?.trim().split(/\s+/)[0];
+    return raw ? absUrl(raw, baseUrl) : null;
+};
+
+const textFrom = (node) => String(node || '').replace(/\s+/g, ' ').trim();
+
 // ---------------------------------------------------------------------------
 // Scraper: unified search
 // ---------------------------------------------------------------------------
@@ -134,8 +160,6 @@ const searchToonStream = async (query) => {
         const results = [];
         const seen = new Set();
 
-        // Primary: the real result grid. Fallback: any grid that is not one of
-        // the site's "Random Series / Random Movies" recommendation rails.
         let items = $('#aa-movies ul.post-lst li');
         if (!items.length) {
             items = $('ul.post-lst li').filter((i, el) => {
@@ -152,7 +176,6 @@ const searchToonStream = async (query) => {
 
             if (image) image = absUrl(image, '');
             if (link) link = fixUrl(absUrl(link));
-
             if (!title || !link || seen.has(link)) return;
             seen.add(link);
 
@@ -166,11 +189,194 @@ const searchToonStream = async (query) => {
                 source: SOURCE_NAME
             });
         });
-
         return results;
     } catch {
         return [];
     }
+};
+
+// AnimeSalt uses a different page theme than ToonStream. These parsers support
+// common WordPress/anime-theme card and episode markup, while returning the
+// same normalized fields as the ToonStream routes.
+const extractAnimeSaltSearchResults = (html) => {
+    const $ = cheerio.load(html);
+    const results = [];
+    const seen = new Set();
+    const cards = $('article, .bs, .bsx, .item, .anime-card, .anime-item, .post-item, .flw-item, .film_list-wrap .flw-item');
+
+    const appendResult = (element) => {
+        const card = $(element);
+        const anchor = card.is('a[href]') ? card : card.find('a[href]').first();
+        const href = anchor.attr('href');
+        const link = href ? absUrl(href, ANIMESALT_BASE) : null;
+        const title = textFrom(
+            card.find('.tt, .title, .name, .entry-title, .post-title, h2, h3').first().text()
+            || anchor.attr('title') || anchor.text()
+        );
+        if (!link || !title || !isSourcePageUrl(link, ANIMESALT_BASE) || seen.has(link)) return;
+        if (/^(home|search|login|register|next|previous|view all)$/i.test(title)) return;
+        seen.add(link);
+        const rating = textFrom(card.find('.rating, .score, .imdb, .vote').first().text()) || null;
+        results.push({
+            title,
+            link,
+            image: imageFrom($, element, ANIMESALT_BASE),
+            type: /movie|film/i.test(`${link} ${card.attr('class') || ''}`) ? 'movie' : 'series',
+            rating,
+            source: ANIMESALT_NAME
+        });
+    };
+
+    cards.each((_i, element) => appendResult(element));
+    if (!results.length) {
+        $('a[href]').each((_i, element) => {
+            const href = $(element).attr('href') || '';
+            if (!/anime|series|movie|film|watch/i.test(href)) return;
+            appendResult(element);
+        });
+    }
+    return results;
+};
+
+const searchAnimeSalt = async (query) => {
+    const encoded = encodeURIComponent(query);
+    const searchUrls = [
+        `${ANIMESALT_BASE}/?s=${encoded}`,
+        `${ANIMESALT_BASE}/search?keyword=${encoded}`
+    ];
+    for (const searchUrl of searchUrls) {
+        const { data } = await axios.get(searchUrl, {
+            headers: getHeaders(ANIMESALT_BASE),
+            maxRedirects: 5,
+            timeout: REQUEST_TIMEOUT
+        });
+        const results = extractAnimeSaltSearchResults(data);
+        if (results.length) return results;
+    }
+    return [];
+};
+
+const extractAnimeSaltEpisodes = (html, pageUrl, requestedSeason = null) => {
+    const $ = cheerio.load(html);
+    const seasonMap = new Map();
+    $('select option, [data-season], .season-list a, .seasons a, .season a').each((_i, el) => {
+        const node = $(el);
+        const seasonNum = node.attr('data-season') || node.attr('value')
+            || (node.attr('href') || '').match(/season[-/ ]?(\d+)/i)?.[1]
+            || node.text().match(/season\s*(\d+)/i)?.[1];
+        if (!seasonNum || !/^\d+$/.test(String(seasonNum))) return;
+        const n = String(seasonNum);
+        if (!seasonMap.has(n)) seasonMap.set(n, {
+            name: textFrom(node.text()) || `Season ${n}`,
+            seasonNum: n,
+            ajaxUrl: node.attr('href') ? absUrl(node.attr('href'), pageUrl) : pageUrl
+        });
+    });
+
+    const seasons = [...seasonMap.values()];
+    const nodes = $('li.episode, .episode-list li, .episodes-list li, .episodes li, .eplister li, .ep-list li, .episode-item, .episodes a, .episode-list a, .episodes-list a, .eplister a');
+    const candidates = nodes.length ? nodes : $('a[href]').filter((_i, el) =>
+        /episode|watch/i.test(`${$(el).attr('href') || ''} ${$(el).text()}`)
+    );
+    const episodes = [];
+    const seen = new Set();
+
+    candidates.each((i, element) => {
+        const node = $(element);
+        const anchor = node.is('a[href]') ? node : node.find('a[href]').first();
+        const href = anchor.attr('href');
+        const link = href ? absUrl(href, pageUrl) : null;
+        if (!link || !isSourcePageUrl(link, ANIMESALT_BASE) || seen.has(link)) return;
+        const title = textFrom(node.find('.ep-title, .title, .name, h2, h3').first().text()
+            || anchor.attr('title') || anchor.text() || node.text());
+        const match = `${title} ${node.attr('data-episode') || ''} ${link}`.match(/(?:s(\d+)\s*e(\d+)|(\d+)\s*[xX]\s*(\d+)|(?:episode|ep)[\s-]*(\d+))/i);
+        const season = match?.[1] || match?.[3] || requestedSeason || null;
+        const episode = match?.[2] || match?.[4] || match?.[5] || null;
+        seen.add(link);
+        episodes.push({
+            epNum: season && episode ? `${season}x${episode}` : (episode ? `E${episode}` : `E${i + 1}`),
+            season: season ? String(season) : null,
+            episode: episode ? String(episode) : null,
+            title: title || `Episode ${i + 1}`,
+            link,
+            image: imageFrom($, element, pageUrl)
+        });
+    });
+
+    const title = textFrom($('h1, .entry-title, .anime-title, .series-title').first().text()) || null;
+    const poster = $('meta[property="og:image"]').attr('content')
+        || $('.poster img, .anime-poster img, .thumb img').first().attr('data-src')
+        || $('.poster img, .anime-poster img, .thumb img').first().attr('src');
+    return {
+        title,
+        poster_image: poster ? absUrl(poster, pageUrl) : null,
+        thumbnail_image: null,
+        page_url: pageUrl,
+        seasons,
+        episodes
+    };
+};
+
+const extractAnimeSaltStreams = (html, pageUrl, req) => {
+    const $ = cheerio.load(html);
+    const streams = [];
+    const downloads = [];
+    const seen = new Set();
+    const addLink = (raw, server, language, download = false) => {
+        if (!raw || /^(#|about:|javascript:|data:)/i.test(raw)) return;
+        const link = absUrl(raw, pageUrl);
+        if (!/^https?:\/\//i.test(link) || link === pageUrl || seen.has(link)) return;
+        seen.add(link);
+        const item = {
+            server: textFrom(server) || `Server ${streams.length + downloads.length + 1}`,
+            language: textFrom(language) || 'Default',
+            link
+        };
+        if (download) {
+            downloads.push({ ...item, quality: 'Unknown' });
+            return;
+        }
+        const direct = /\.(?:m3u8|mp4|webm)(?:\?|$)/i.test(link);
+        streams.push({
+            ...item,
+            resolved: direct,
+            is_bypassed: false,
+            type: 'embed',
+            video_url: direct ? link : null,
+            play_url: `${selfOrigin(req)}/toonstream/play?url=${encodeURIComponent(link)}`
+        });
+    };
+
+    $('iframe, frame').each((i, el) => {
+        const node = $(el);
+        const raw = node.attr('src') || node.attr('data-src') || node.attr('data-lazy-src');
+        const wrapper = node.closest('.server, .server-item, .player, .video, .tab-pane, li, .item');
+        const label = wrapper.find('.server-name, .server, .name, button, a').first().text()
+            || wrapper.attr('data-server') || wrapper.text();
+        const language = wrapper.attr('data-language') || wrapper.find('[data-language]').attr('data-language');
+        addLink(raw, label || `Server ${i + 1}`, language);
+    });
+    $('video source, video[src], source[src]').each((_i, el) => addLink($(el).attr('src'), 'Direct video', 'Default'));
+    $('a[href]').each((i, el) => {
+        const node = $(el);
+        const label = textFrom(node.text() || node.attr('title') || node.attr('aria-label'));
+        const raw = node.attr('href');
+        if (!raw) return;
+        if (/download/i.test(`${label} ${raw}`)) addLink(raw, label || `Download ${i + 1}`, 'Default', true);
+        else if (/watch|play|server|stream|embed|moly|turbo|filemoon|vidstream/i.test(`${label} ${raw}`)) {
+            addLink(raw, label || `Server ${streams.length + 1}`, 'Default');
+        }
+    });
+
+    const title = textFrom($('h1, .entry-title, .episode-title, .anime-title').first().text()) || null;
+    const poster = $('meta[property="og:image"]').attr('content') || $('video').attr('poster') || null;
+    return {
+        title,
+        poster_image: poster ? absUrl(poster, pageUrl) : null,
+        thumbnail_image: null,
+        streams,
+        downloads
+    };
 };
 
 // ---------------------------------------------------------------------------
@@ -417,13 +623,17 @@ const serviceCard = (req, res) => {
         version: '1.0.0',
         status: 'Active',
         message: 'ToonsWorld scraper API is running.',
-        sources: [SOURCE_NAME],
+        sources: [SOURCE_NAME, ANIMESALT_NAME],
+        bases: { toonstream: SOURCE_BASE, animesalt: ANIMESALT_BASE },
         base: SOURCE_BASE,
         endpoints: [
             'GET /search?q=<query>',
             'GET /toonstream/search?q=<query>',
             'GET /toonstream/episodes?url=<series_url>&season=<n>',
             'GET /toonstream/streams?url=<episode_url>',
+            'GET /animesalt/search?q=<query>',
+            'GET /animesalt/episodes?url=<series_url>&season=<n>',
+            'GET /animesalt/streams?url=<episode_url>',
             'GET /toonstream/play?url=<stream_link>  (framable universal player)',
             'GET /toonstream/embed?url=<embed_link> (recursive proxy used by /play)',
             'GET /tmdb/episode-thumbnail?title=&season=&episode='
@@ -435,13 +645,30 @@ const serviceCard = (req, res) => {
 app.get('/', serviceCard);
 app.get('/status', serviceCard);
 
-// 01 — unified search (ToonStream only, kept as the generic entry point)
+// 01 — unified search (defaults to ToonStream; accepts source=animesalt|all)
 app.get('/search', async (req, res) => {
     const query = req.query.q;
     if (!query) return res.status(400).json({ error: "Query parameter 'q' is required" });
+    const requestedSource = String(req.query.source || 'toonstream').toLowerCase();
+    if (!['toonstream', 'animesalt', 'all'].includes(requestedSource)) {
+        return res.status(400).json({ error: "source must be 'toonstream', 'animesalt', or 'all'" });
+    }
 
-    const results = await searchToonStream(query);
-    res.json({ query, source: SOURCE_NAME, total: results.length, results });
+    try {
+        const sources = requestedSource === 'all' ? ['toonstream', 'animesalt'] : [requestedSource];
+        const resultsBySource = await Promise.all(sources.map((source) =>
+            source === 'animesalt' ? searchAnimeSalt(query) : searchToonStream(query)
+        ));
+        const results = resultsBySource.flat();
+        res.json({
+            query,
+            source: requestedSource === 'all' ? 'All' : (requestedSource === 'animesalt' ? ANIMESALT_NAME : SOURCE_NAME),
+            total: results.length,
+            results
+        });
+    } catch (err) {
+        handleScraperError(res, err, 'Failed to search requested source');
+    }
 });
 
 // 02 — dedicated search
@@ -457,7 +684,7 @@ app.get('/toonstream/search', async (req, res) => {
 app.get('/toonstream/episodes', async (req, res) => {
     const rawUrl = req.query.url;
     if (!rawUrl) return res.status(400).json({ error: 'URL is required' });
-    if (!rawUrl.includes(new URL(SOURCE_BASE).hostname)) {
+    if (!isSourcePageUrl(rawUrl, SOURCE_BASE)) {
         return res.status(400).json({ error: `Only ${SOURCE_BASE} URLs are accepted` });
     }
 
@@ -560,7 +787,7 @@ app.get('/toonstream/episodes', async (req, res) => {
 app.get('/toonstream/streams', async (req, res) => {
     const rawUrl = req.query.url;
     if (!rawUrl) return res.status(400).json({ error: 'URL is required' });
-    if (!rawUrl.includes(new URL(SOURCE_BASE).hostname)) {
+    if (!isSourcePageUrl(rawUrl, SOURCE_BASE)) {
         return res.status(400).json({ error: `Only ${SOURCE_BASE} URLs are accepted` });
     }
 
@@ -678,7 +905,69 @@ app.get('/toonstream/streams', async (req, res) => {
     }
 });
 
-// 05 — TMDb metadata / episode stills (the artwork layer)
+// 05 — AnimeSalt search
+app.get('/animesalt/search', async (req, res) => {
+    const query = textFrom(req.query.q);
+    if (!query) return res.status(400).json({ error: "Query 'q' is required" });
+    try {
+        const results = await searchAnimeSalt(query);
+        res.json({ source: ANIMESALT_NAME, query, total: results.length, results });
+    } catch (err) {
+        handleScraperError(res, err, 'Failed to search AnimeSalt');
+    }
+});
+
+// 06 — AnimeSalt series page -> seasons and episodes
+app.get('/animesalt/episodes', async (req, res) => {
+    const rawUrl = req.query.url;
+    if (!rawUrl || !isSourcePageUrl(rawUrl, ANIMESALT_BASE)) {
+        return res.status(400).json({ error: `A valid ${ANIMESALT_BASE} series URL is required` });
+    }
+    const pageUrl = sourcePageUrl(rawUrl, ANIMESALT_BASE);
+    try {
+        const { data } = await axios.get(pageUrl, {
+            headers: getHeaders(ANIMESALT_BASE),
+            maxRedirects: 5,
+            timeout: REQUEST_TIMEOUT
+        });
+        let result = extractAnimeSaltEpisodes(data, pageUrl, req.query.season || null);
+        const requestedSeason = req.query.season ? String(req.query.season) : null;
+        const season = requestedSeason && result.seasons.find((item) => item.seasonNum === requestedSeason);
+        if (season?.ajaxUrl && season.ajaxUrl !== pageUrl && isSourcePageUrl(season.ajaxUrl, ANIMESALT_BASE)) {
+            const fragment = await axios.get(season.ajaxUrl, {
+                headers: { ...getHeaders(ANIMESALT_BASE), 'X-Requested-With': 'XMLHttpRequest' },
+                maxRedirects: 5,
+                timeout: REQUEST_TIMEOUT
+            });
+            const seasonResult = extractAnimeSaltEpisodes(fragment.data, season.ajaxUrl, requestedSeason);
+            result = { ...result, episodes: seasonResult.episodes, page_url: season.ajaxUrl };
+        }
+        res.json({ source: ANIMESALT_NAME, ...result });
+    } catch (err) {
+        handleScraperError(res, err, 'Failed to load episodes from AnimeSalt');
+    }
+});
+
+// 07 — AnimeSalt episode page -> available player and download links
+app.get('/animesalt/streams', async (req, res) => {
+    const rawUrl = req.query.url;
+    if (!rawUrl || !isSourcePageUrl(rawUrl, ANIMESALT_BASE)) {
+        return res.status(400).json({ error: `A valid ${ANIMESALT_BASE} episode URL is required` });
+    }
+    const pageUrl = sourcePageUrl(rawUrl, ANIMESALT_BASE);
+    try {
+        const { data } = await axios.get(pageUrl, {
+            headers: getHeaders(ANIMESALT_BASE),
+            maxRedirects: 5,
+            timeout: REQUEST_TIMEOUT
+        });
+        res.json({ source: ANIMESALT_NAME, ...extractAnimeSaltStreams(data, pageUrl, req) });
+    } catch (err) {
+        handleScraperError(res, err, 'Failed to load streams from AnimeSalt');
+    }
+});
+
+// 08 — TMDb metadata / episode stills (the artwork layer)
 app.get('/tmdb/episode-thumbnail', async (req, res) => {
     const { title, season, episode } = req.query;
     if (!title || !season || !episode) {
@@ -771,12 +1060,9 @@ app.get('/toonstream/play', async (req, res) => {
 
 // Catch-all -> structured 404
 app.use((req, res) => {
-    const removed = /^\/animesalt/i.test(req.path);
     res.status(404).json({
         error: `Unknown endpoint: ${req.method} ${req.path}`,
-        hint: removed
-            ? 'ToonsWorld API is single-source: there are no /animesalt/* routes. Use /toonstream/search, /toonstream/episodes or /toonstream/streams.'
-            : 'See GET /status for the endpoint list.'
+        hint: 'See GET /status for the endpoint list.'
     });
 });
 

@@ -1,10 +1,9 @@
 # ToonsWorld API ™
 
-A single-source streaming extraction API for **ToonStream**, pointed at its new home:
-**https://tooniboy.xyz**
-
-Built in the spirit of *FetchStream API*, but deliberately narrowed to one target
-platform — no AnimeSalt routes, no second scraper, one host in and clean JSON out.
+A multi-source anime search and stream extraction API for **ToonStream**
+(`https://tooniboy.xyz`) and **AnimeSalt** (`https://animesalt.cx`). The API
+normalizes search, episode, and player-link responses while keeping source-specific
+routes available.
 
 ---
 
@@ -13,17 +12,22 @@ platform — no AnimeSalt routes, no second scraper, one host in and clean JSON 
 | # | Method | Route | Params | Returns |
 |---|--------|-------|--------|---------|
 | 00 | `GET` | `/` | — | service card + route list |
-| 01 | `GET` | `/search` | `q` | `{ query, total, results[] }` |
+| 01 | `GET` | `/search` | `q`, `source?` | `{ query, source, total, results[] }` |
 | 02 | `GET` | `/toonstream/search` | `q` | `{ source, results[] }` |
-| 03 | `GET` | `/toonstream/episodes` | `url`, `season` | `{ seasons[], episodes[] }` |
+| 03 | `GET` | `/toonstream/episodes` | `url`, `season?` | `{ seasons[], episodes[] }` |
 | 04 | `GET` | `/toonstream/streams` | `url` | `{ streams[], downloads[] }` |
-| 05 | `GET` | `/tmdb/episode-thumbnail` | `title`, `season`, `episode` | `{ found, thumbnails{} }` |
-| 06 | `GET` | `/toonstream/play` | `url`, `title?`, `poster?` | **framable HTML player page** |
-| 07 | `GET` | `/toonstream/embed` | `url` | **framable HTML (recursive proxy)** |
+| 05 | `GET` | `/animesalt/search` | `q` | `{ source, results[] }` |
+| 06 | `GET` | `/animesalt/episodes` | `url`, `season?` | `{ seasons[], episodes[] }` |
+| 07 | `GET` | `/animesalt/streams` | `url` | `{ streams[], downloads[] }` |
+| 08 | `GET` | `/tmdb/episode-thumbnail` | `title`, `season`, `episode` | `{ found, thumbnails{} }` |
+| 09 | `GET` | `/toonstream/play` | `url`, `title?`, `poster?` | **framable HTML player page** |
+| 10 | `GET` | `/toonstream/embed` | `url` | **framable HTML (recursive proxy)** |
 
 ```bash
-curl "http://localhost:3000/search?q=naruto"
-curl "http://localhost:3000/toonstream/episodes?url=https://tooniboy.xyz/series/<slug>/"
+curl "http://localhost:3000/search?q=naruto&source=all"
+curl "http://localhost:3000/animesalt/search?q=naruto"
+curl "http://localhost:3000/animesalt/episodes?url=https://animesalt.cx/anime/<slug>/"
+curl "http://localhost:3000/animesalt/streams?url=https://animesalt.cx/episode/<slug>/"
 curl "http://localhost:3000/toonstream/episodes?url=https://tooniboy.xyz/series/<slug>/&season=2"
 curl "http://localhost:3000/toonstream/streams?url=https://tooniboy.xyz/episode/<slug>/"
 ```
@@ -189,8 +193,9 @@ curl "https://<your-project>.vercel.app/status"          # service card, 200
 curl "https://<your-project>.vercel.app/search?q=naruto" # results, 200
 ```
 
-`/api/*` is an alias of the root routes (`/api/search` ≡ `/search`), and
-`/animesalt/*` deliberately does not exist — ToonsWorld API is single-source.
+`/api/*` is an alias of the root routes (`/api/search` ≡ `/search`). AnimeSalt
+has source-specific routes under `/animesalt/*`; `/search?source=all` queries both
+providers.
 
 ---
 
@@ -207,14 +212,25 @@ curl "https://<your-project>.vercel.app/search?q=naruto" # results, 200
 | download modal | `.cyber-modal .link-row` |
 | backdrop art | `.bghd img.TPostBg` |
 
+## AnimeSalt extraction behavior
+
+The AnimeSalt adapter queries `/?s=<query>` and recognizes common anime-theme
+cards, season lists, episode lists, static iframes, `<video>/<source>` tags, and
+links labeled as players or downloads. Its output uses the same normalized
+fields as ToonStream. Because AnimeSalt's page selectors may change, the route
+can return empty lists when its markup differs or content is rendered only by
+client-side JavaScript. Live AnimeSalt pages could not be fetched from this
+sandbox, so these selectors are best-effort and still need verification against
+the deployed provider.
+
 Notes:
 
-* Search results are scoped to `#aa-movies` so the site's *Random Series* /
+* Search results are scoped to `#aa-movies` for ToonStream so the site's *Random Series* /
   *Random Movies* rails are never reported as matches.
 * `season=n` fetches the site's own AJAX fragment (`/series/<slug>/season/<n>`),
   which returns bare `<li>` nodes.
-* `url` parameters are validated against the source host — only
-  `tooniboy.xyz` URLs are accepted.
+* ToonStream routes accept `tooniboy.xyz` URLs; AnimeSalt routes accept
+  `animesalt.cx` and its subdomains.
 * Embeds are walked once: a nested iframe is followed, otherwise the page is
   scanned for a raw `.m3u8` / `.mp4`. If the host only serves its player through
   JavaScript, the original embed URL is returned with `is_bypassed: false`.
