@@ -167,7 +167,7 @@ Returns the same normalized `title`, `poster_image`, `seasons[]`, and `episodes[
 curl 'https://<api-domain>/animesalt/streams?url=https%3A%2F%2Fanimesalt.cx%2Fepisode%2Fexample-episode%2F'
 ```
 
-Returns `source`, `title`, `poster_image`, `streams[]`, and `downloads[]`. The adapter inspects static iframe/frame, video/source, and player/download links in the returned HTML. Each extracted stream has a `play_url` pointing to `/toonstream/play`. Client-rendered server selectors or API-loaded player links may not appear in the HTML and therefore may be missed.
+Returns `source`, `title`, `poster_image`, `streams[]`, and `downloads[]`. The adapter inspects static iframe/frame, video/source, and player/download links in the returned HTML. It attempts to infer language from nearby labels and `data-language` attributes; missing labels remain `Default`. Each extracted stream has a `play_url` pointing to `/toonstream/play`. Client-rendered server selectors or API-loaded player links may not appear in the HTML and therefore may be missed.
 
 ### `GET /toonstream/play` — best-effort framable player
 
