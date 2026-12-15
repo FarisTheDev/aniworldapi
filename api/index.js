@@ -145,6 +145,18 @@ const imageFrom = ($, element, baseUrl) => {
 
 const textFrom = (node) => String(node || '').replace(/\s+/g, ' ').trim();
 
+const inferLanguage = (...values) => {
+    const pattern = /\b(multi[\s-]?audio|hindi|english|japanese|tamil|telugu|bengali|urdu|korean|chinese|arabic|french|german|spanish)\b/i;
+    for (const value of values) {
+        const match = textFrom(value).match(pattern);
+        if (!match) continue;
+        const normalized = match[1].toLowerCase().replace(/[\s-]+/g, '');
+        if (normalized === 'multiaudio') return 'Multi Audio';
+        return normalized.charAt(0).toUpperCase() + normalized.slice(1);
+    }
+    return 'Default';
+};
+
 // ---------------------------------------------------------------------------
 // Scraper: unified search
 // ---------------------------------------------------------------------------
@@ -353,7 +365,22 @@ const extractAnimeSaltStreams = (html, pageUrl, req) => {
         const wrapper = node.closest('.server, .server-item, .player, .video, .tab-pane, li, .item');
         const label = wrapper.find('.server-name, .server, .name, button, a').first().text()
             || wrapper.attr('data-server') || wrapper.text();
-        const language = wrapper.attr('data-language') || wrapper.find('[data-language]').attr('data-language');
+        let language = 'Default';
+        let context = wrapper;
+        for (let depth = 0; depth < 4 && language === 'Default'; depth += 1) {
+            const languageLabels = context.find('[data-language], [data-lang], .language, .lang, .audio, .dub, .sub')
+                .map((_j, item) => {
+                    const entry = $(item);
+                    return `${entry.attr('data-language') || ''} ${entry.attr('data-lang') || ''} ${entry.text()}`;
+                })
+                .get()
+                .join(' ');
+            language = inferLanguage(
+                context.attr('data-language'), context.attr('data-lang'), context.attr('aria-label'),
+                context.attr('class'), languageLabels, depth === 0 ? context.text() : '', node.attr('title')
+            );
+            context = context.parent();
+        }
         addLink(raw, label || `Server ${i + 1}`, language);
     });
     $('video source, video[src], source[src]').each((_i, el) => addLink($(el).attr('src'), 'Direct video', 'Default'));
@@ -362,9 +389,14 @@ const extractAnimeSaltStreams = (html, pageUrl, req) => {
         const label = textFrom(node.text() || node.attr('title') || node.attr('aria-label'));
         const raw = node.attr('href');
         if (!raw) return;
-        if (/download/i.test(`${label} ${raw}`)) addLink(raw, label || `Download ${i + 1}`, 'Default', true);
+        const wrapper = node.closest('.server, .server-item, .player, .video, .tab-pane, li, .item');
+        const language = inferLanguage(
+            node.attr('data-language'), node.attr('data-lang'),
+            wrapper.attr('data-language'), wrapper.attr('data-lang'), wrapper.attr('class'), wrapper.text()
+        );
+        if (/download/i.test(`${label} ${raw}`)) addLink(raw, label || `Download ${i + 1}`, language, true);
         else if (/watch|play|server|stream|embed|moly|turbo|filemoon|vidstream/i.test(`${label} ${raw}`)) {
-            addLink(raw, label || `Server ${streams.length + 1}`, 'Default');
+            addLink(raw, label || `Server ${streams.length + 1}`, language);
         }
     });
 

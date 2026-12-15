@@ -214,10 +214,11 @@ providers.
 
 ## AnimeSalt extraction behavior
 
-The AnimeSalt adapter queries `/?s=<query>` and recognizes common anime-theme
-cards, season lists, episode lists, static iframes, `<video>/<source>` tags, and
-links labeled as players or downloads. Its output uses the same normalized
-fields as ToonStream. Because AnimeSalt's page selectors may change, the route
+The AnimeSalt adapter queries `/?s=<query>` (then tries `/search?keyword=` if no
+cards are found) and recognizes common anime-theme cards, season lists, episode
+lists, static iframes, `<video>/<source>` tags, and links labeled as players or
+downloads. It attempts to infer audio language from nearby labels and
+`data-language` attributes. Its output uses the same normalized fields as ToonStream. Because AnimeSalt's page selectors may change, the route
 can return empty lists when its markup differs or content is rendered only by
 client-side JavaScript. Live AnimeSalt pages could not be fetched from this
 sandbox, so these selectors are best-effort and still need verification against
